@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %} Análisis {% endblock %}
+
+{% block content %}
+<h2>Ejecutar Análisis Spark</h2>
+
+<button id="runAnalysisBtn" data-analysis="1">Ejecutar análisis</button>
+
+<!-- Barra de carga -->
+<div id="loaderContainer" style="display:none; margin-top:20px;">
+    <div style="width:100%; background:#ddd; border-radius:10px;">
+        <div id="loaderBar" style="width:0%; height:20px; background:#4caf50; border-radius:10px;"></div>
+    </div>
+    <p id="loaderText">Cargando análisis...</p>
+</div>
+
+<!-- Resultado -->
+<div id="result" style="margin-top:20px;"></div>
+
+<script>
+document.getElementById("runAnalysisBtn").addEventListener("click", function() {
+    const analysisId = this.getAttribute("data-analysis");
+
+    // Mostrar loader
+    document.getElementById("loaderContainer").style.display = "block";
+    document.getElementById("loaderBar").style.width = "0%";
+    document.getElementById("loaderText").innerText = "Iniciando...";
+
+    // Simulación de progreso mientras Spark corre
+    let progress = 0;
+    let interval = setInterval(() => {
+        if (progress < 95) {  // no llega a 100% hasta que termine
+            progress += 5;
+            document.getElementById("loaderBar").style.width = progress + "%";
+            document.getElementById("loaderText").innerText = "Procesando... " + progress + "%";
+        }
+    }, 500);
+
+    // Petición AJAX al backend
+    fetch(`/admin/analisis/run/${analysisId}`, {method: "POST"})
+        .then(response => response.json())
+        .then(data => {
+            clearInterval(interval);
+            document.getElementById("loaderBar").style.width = "100%";
+            document.getElementById("loaderText").innerText = "Completado ✅";
+
+            document.getElementById("result").innerHTML =
+                `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+        })
+        .catch(err => {
+            clearInterval(interval);
+            document.getElementById("loaderText").innerText = "Error ❌";
+            document.getElementById("result").innerText = err;
+        });
+});
+</script>
+{% endblock %}

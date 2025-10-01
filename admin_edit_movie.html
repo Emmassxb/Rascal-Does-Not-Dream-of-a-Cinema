@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Editar Película{% endblock %}
+{% block content %}
+<h3>Editar: {{ movie.title }}</h3>
+<form method="POST">
+  <div class="mb-2"><label>Título</label><input name="title" class="form-control" value="{{ movie.title }}"></div>
+  <div class="mb-2"><label>Año</label><input name="year" class="form-control" value="{{ movie.year }}"></div>
+  <div class="mb-2"><label>Géneros (|)</label><input name="genres" class="form-control" value="{{ movie.genres | join('|') if movie.genres else '' }}"></div>
+  <div class="mb-2"><label>Cast (|)</label><input name="cast" class="form-control" value="{{ movie.cast | join('|') if movie.cast else '' }}"></div>
+  <div class="mb-2"><label>Director</label><input name="director" class="form-control" value="{{ movie.director }}"></div>
+  <button class="btn btn-light">Actualizar</button>
+</form>
+{% endblock %}

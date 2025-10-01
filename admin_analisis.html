@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Análisis{% endblock %}
+{% block content %}
+<h3>Analíticas</h3>
+<div class="list-group">
+  {% for a in analyses %}
+    <a class="list-group-item list-group-item-action bg-secondary text-light" href="{{ url_for('run_admin_analysis', analysis_id=a.id) }}">{{ a.title }}</a>
+  {% endfor %}
+</div>
+{% endblock %}

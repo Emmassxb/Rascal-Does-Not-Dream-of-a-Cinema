@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Inicio{% endblock %}
+{% block content %}
+<h2>Películas</h2>
+<div class="row g-3">
+    {% for p in peliculas %}
+    <div class="col-sm-6 col-md-4 col-lg-3">
+        <div class="card bg-secondary text-light">
+            {% if p.poster_path %}
+            <img src="{{ url_for('static', filename=p.poster_path) }}" class="card-img-top" alt="{{ p.title }}">
+            {% endif %}
+            <div class="card-body">
+                <h5 class="card-title">{{ p.title }}</h5>
+                {% if p.year %}<p class="card-text"><small>{{ p.year }}</small></p>{% endif %}
+                {% if p.director %}<p class="card-text"><small>Dir: {{ p.director }}</small></p>{% endif %}
+                <a class="btn btn-sm btn-light" href="{{ url_for('movie_detail', movieId=p.movieId) }}">Ver detalles</a>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+{% endblock %}

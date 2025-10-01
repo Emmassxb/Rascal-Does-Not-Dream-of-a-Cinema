@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Mi Perfil{% endblock %}
+{% block content %}
+<h3>Hola, {{ user.username }}</h3>
+
+<h5>Reseñas</h5>
+<ul class="list-group mb-3">
+  {% for r in reseñas %}
+    <li class="list-group-item bg-dark text-light">
+      <strong>{{ r.movieId }}</strong> — {{ r.rating }} — {{ r.text }}
+    </li>
+  {% else %}
+    <li class="list-group-item bg-dark text-light">Sin reseñas</li>
+  {% endfor %}
+</ul>
+
+<h5>Watchlist</h5>
+<ul class="list-group mb-3">
+  {% for w in watchlist %}
+    <li class="list-group-item bg-dark text-light">MovieId: {{ w.movieId }}</li>
+  {% else %}
+    <li class="list-group-item bg-dark text-light">Watchlist vacía</li>
+  {% endfor %}
+</ul>
+{% endblock %}
