@@ -1,9 +1,11 @@
+# app.py (versión corregida con tqdm y protecciones contra hang en index)
 import os, sys, traceback, io, base64
 from datetime import datetime
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
 from pymongo import MongoClient
+from pymongo.errors import ExecutionTimeout
 from werkzeug.utils import secure_filename
-from pyspark.sql import SparkSession
+from pyspark.sql import SparkSession  #<-- se importa condicionalmente en runtime si ENABLE_SPARK=1
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -12,6 +14,9 @@ import pandas as pd
 from bson.objectid import ObjectId
 from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
+from tqdm import tqdm  # barra de progreso en consola
+import time
+from tqdm import tqdm
 
 # ───────── CONFIG ─────────
 os.environ["PYSPARK_PYTHON"] = sys.executable
@@ -35,22 +40,31 @@ reviews_col = db["reseñas"]
 follow_col = db["followers"]
 watchlist_col = db["watchlist"]
 
-# Spark: no iniciar por defecto (evita bloquear la app).
+# Spark: singleton controlado por variable de entorno (no se inicia por defecto).
 spark_session = None
 def get_spark_session_singleton():
+    """
+    Inicia Spark solo si ENABLE_SPARK=1 en el entorno.
+    Esto evita que la app se quede colgada en entornos sin Spark.
+    """
     global spark_session
     if spark_session is None:
-        # Si quieres usar Spark, descomenta la siguiente parte
-        print("[INFO] Spark no instanciado por defecto (evita bloqueo). Usa get_spark_session_singleton() si lo necesitas.")
-        # from pyspark.sql import SparkSession
-        # spark_session = SparkSession.builder \
-        #     .appName("PeliculasApp") \
-        #     .config("spark.driver.memory", "4g") \
-        #     .config("spark.executor.memory", "4g") \
-        #     .config("spark.sql.shuffle.partitions", "50") \
-        #     .config("spark.mongodb.input.uri", "mongodb://127.0.0.1/Peliculas_database.peliculas") \
-        #     .config("spark.mongodb.output.uri", "mongodb://127.0.0.1/Peliculas_database.peliculas") \
-        #     .getOrCreate()
+        if os.environ.get('ENABLE_SPARK', '0') != '1':
+            print("[INFO] Spark deshabilitado por defecto. Exporta ENABLE_SPARK=1 para activarlo.")
+            return None
+        # importamos Spark localmente
+        try:
+            from pyspark.sql import SparkSession
+            spark_session = SparkSession.builder \
+                .appName("PeliculasApp") \
+                .config("spark.driver.memory", "4g") \
+                .config("spark.executor.memory", "4g") \
+                .config("spark.sql.shuffle.partitions", "50") \
+                .getOrCreate()
+            print("[INFO] Spark iniciado.")
+        except Exception as e:
+            print("[ERROR] No se pudo iniciar Spark:", e)
+            spark_session = None
     return spark_session
 
 # Helpers
@@ -142,12 +156,15 @@ def admin_add_movie():
     if request.method=='POST':
         try:
             title = request.form['title'].strip()
-            movieId = int(request.form.get('movieId') or 0)
             year = request.form.get('year') or None
             genres = request.form.get('genres','')
             genres = [g.strip() for g in genres.split('|') if g.strip()]
             director = request.form.get('director','').strip()
             cast = [c.strip() for c in request.form.get('cast','').split('|') if c.strip()]
+
+            # 🔹 ID automático
+            last_movie = movies_col.find_one(sort=[("movieId", -1)])
+            movieId = (last_movie['movieId'] + 1) if last_movie else 1
 
             poster = request.files.get('poster')
             poster_path = None
@@ -156,34 +173,51 @@ def admin_add_movie():
                 poster.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
                 poster_path = f'posters/{filename}'
 
-            movies_col.update_one({'movieId': movieId}, {'$set':{
-                'movieId': movieId, 'title': title, 'year': year, 'genres': genres,
-                'director': director, 'cast': cast, 'poster_path': poster_path
-            }}, upsert=True)
-            flash('Película agregada/actualizada', 'success')
+            movies_col.insert_one({
+                'movieId': movieId, 'title': title, 'year': year,
+                'genres': genres, 'director': director,
+                'cast': cast, 'poster_path': poster_path
+            })
+            flash(f'Película agregada con ID {movieId}', 'success')
             return redirect(url_for('index'))
         except Exception as e:
             traceback.print_exc()
             flash('Error al agregar película', 'error')
     return render_template('admin_add_movie.html')
 
+
 @app.route('/admin/movie/edit/<int:movieId>', methods=['GET','POST'])
 @require_login
 @require_admin
 def admin_edit_movie(movieId):
     movie = movies_col.find_one({'movieId': movieId})
+    if not movie:
+        flash('Película no encontrada', 'error')
+        return redirect(url_for('index'))
+
     if request.method=='POST':
         data = {}
-        for k in ['title','year','director']:
-            if request.form.get(k):
-                data[k] = request.form.get(k)
+        for field in ['title','year','director']:
+            if request.form.get(field):
+                data[field] = request.form.get(field).strip()
+
         if request.form.get('genres'):
             data['genres'] = [g.strip() for g in request.form.get('genres').split('|') if g.strip()]
+
         if request.form.get('cast'):
             data['cast'] = [c.strip() for c in request.form.get('cast').split('|') if c.strip()]
+
+        # 🔹 Cambiar poster
+        poster = request.files.get('poster')
+        if poster and allowed_file(poster.filename):
+            filename = secure_filename(f"{movieId}_{poster.filename}")
+            poster.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+            data['poster_path'] = f'posters/{filename}'
+
         movies_col.update_one({'movieId': movieId}, {'$set': data})
         flash('Película actualizada', 'success')
         return redirect(url_for('movie_detail', movieId=movieId))
+
     return render_template('admin_edit_movie.html', movie=movie)
 
 # -------------------------
@@ -256,14 +290,25 @@ movie_searcher = MovieSearch(movies_col, batch_size=500)
 @app.route('/', methods=['GET'])
 def index():
     q = request.args.get('busqueda', '').strip()
+    tipo_busqueda = request.args.get('tipo_busqueda', 'movies')  # filtro por tipo
+
+    peliculas, directores, cast, generos, usuarios = [], [], [], [], []
+    popular_from_followed = []
 
     if q:
-        peliculas = movie_searcher.search(q, tipo='movies', limit=50)
-        directores = movie_searcher.search(q, tipo='directors', limit=50)
-        cast = movie_searcher.search(q, tipo='cast', limit=50)
-        generos = movie_searcher.search(q, tipo='genres', limit=50)
-        usuarios = movie_searcher.search(q, tipo='users', limit=50)
+        # Buscar SOLO según el tipo elegido
+        if tipo_busqueda == 'movies':
+            peliculas = movie_searcher.search(q, tipo='movies', limit=50)
+        elif tipo_busqueda == 'directors':
+            directores = movie_searcher.search(q, tipo='directors', limit=50)
+        elif tipo_busqueda == 'cast':
+            cast = movie_searcher.search(q, tipo='cast', limit=50)
+        elif tipo_busqueda == 'genres':
+            generos = movie_searcher.search(q, tipo='genres', limit=50)
+        elif tipo_busqueda == 'users':
+            usuarios = movie_searcher.search(q, tipo='users', limit=50)
     else:
+        # TOP películas por rating promedio
         pipeline = [
             {'$lookup': {
                 'from': 'reseñas',
@@ -275,12 +320,48 @@ def index():
             {'$sort': {'rating_avg': -1}},
             {'$limit': 10}
         ]
-        peliculas = list(movies_col.aggregate(pipeline))
+        try:
+            peliculas = list(movies_col.aggregate(pipeline, allowDiskUse=True, maxTimeMS=2000))
+            if not peliculas:
+                peliculas = list(movies_col.find({}, {'_id': 0}).sort('movieId', -1).limit(10))
+        except Exception as e:
+            print("[WARN] Error al obtener películas:", e)
+            peliculas = list(movies_col.find({}, {'_id': 0}).limit(10))
 
-        directores, cast, generos, usuarios = [], [], [], []
+        # Popular entre seguidos
+        try:
+            if 'user_id' in session:
+                me = users_col.find_one({'_id': ObjectId(session['user_id'])})
+                if me:
+                    followed = list(follow_col.find({'follower': me['_id']}))
+                    followed_ids = [f['followed'] for f in followed]
+                    if followed_ids:
+                        pipeline_f = [
+                            {'$match': {'userId': {'$in': followed_ids}}},
+                            {'$group': {'_id': '$movieId', 'count': {'$sum': 1}}},
+                            {'$sort': {'count': -1}},
+                            {'$limit': 10}
+                        ]
+                        top_followed = list(reviews_col.aggregate(pipeline_f, maxTimeMS=2000))
+                        movie_ids = [t['_id'] for t in top_followed if t.get('_id') is not None]
+                        if movie_ids:
+                            popular_from_followed = list(movies_col.find({'movieId': {'$in': movie_ids}}))
+                            id_to_movie = {m['movieId']: m for m in popular_from_followed}
+                            popular_from_followed = [id_to_movie[mid] for mid in movie_ids if mid in id_to_movie]
+        except Exception as e:
+            print("[WARN] Error al generar 'popular_from_followed':", e)
 
-    return render_template('index.html', busqueda=q, peliculas=peliculas,
-                           directores=directores, cast=cast, generos=generos, usuarios=usuarios)
+    return render_template('index.html',
+                           busqueda=q,
+                           tipo_busqueda=tipo_busqueda,
+                           peliculas=peliculas,
+                           directores=directores,
+                           cast=cast,
+                           generos=generos,
+                           usuarios=usuarios,
+                           popular_from_followed=popular_from_followed)
+
+from bson.objectid import ObjectId
 
 @app.route('/movie/<int:movieId>')
 def movie_detail(movieId):
@@ -293,12 +374,17 @@ def movie_detail(movieId):
         movie['genres'] = [g.strip() for g in movie['genres'].split('|') if g.strip()]
 
     movie_reviews = list(reviews_col.find({'movieId': movieId}).sort('created_at', -1).limit(200))
+
+    # Agregar username a cada reseña
+    for review in movie_reviews:
+        user = users_col.find_one({"_id": review["userId"]})  # <-- usar el mismo tipo de userId
+        review["username"] = user["username"] if user else "Desconocido"
+
     ratings = [r['rating'] for r in movie_reviews if r.get('rating') is not None]
     avg_rating = round(sum(ratings)/len(ratings), 2) if ratings else None
 
     b64_graph = None
     if ratings:
-        # estilo oscuro para gráficos
         sns.set_theme(style="darkgrid")
         plt.rcParams.update({
             "axes.facecolor": "#2E2E2E",
@@ -312,7 +398,6 @@ def movie_detail(movieId):
             "grid.linestyle": "--",
         })
         sns.set_palette("bright")
-
         fig = plt.figure(figsize=(6,4))
         ax = fig.add_subplot(1,1,1)
         sns.histplot(ratings, bins=5, kde=False, ax=ax)
@@ -321,8 +406,71 @@ def movie_detail(movieId):
         ax.set_ylabel("Cantidad")
         b64_graph = image_to_base64_bytes(fig)
 
-    return render_template('movie_detail.html', movie=movie, reviews=movie_reviews, avg_rating=avg_rating, ratings_graph=b64_graph)
+    # Verificar rol admin
+    is_admin = False
+    if "user_id" in session:
+        current_user = users_col.find_one({"_id": ObjectId(session["user_id"])})
+        if current_user and current_user.get("rol") == "admin":
+            is_admin = True
 
+    return render_template('movie_detail.html',
+                           movie=movie,
+                           reviews=movie_reviews,
+                           avg_rating=avg_rating,
+                           ratings_graph=b64_graph,
+                           is_admin=is_admin,
+                           now=datetime.utcnow().strftime('%Y-%m-%d'))
+
+@app.route('/movie/<int:movieId>/edit', methods=['GET'])
+@require_login
+@require_admin
+def edit_movie_form(movieId):
+    movie = movies_col.find_one({'movieId': movieId})
+    if not movie:
+        flash('Película no encontrada', 'error')
+        return redirect(url_for('index'))
+    return render_template('admin_edit_movie.html', movie=movie)
+
+from flask import current_app, flash, redirect, url_for, request
+from bson.objectid import ObjectId
+@app.route('/movie/<int:movieId>/edit', methods=['POST'])
+@require_login
+@require_admin
+def edit_movie(movieId):
+    movie = movies_col.find_one({"movieId": movieId})
+    if not movie:
+        flash("Película no encontrada", "error")
+        return redirect(url_for("index"))
+
+    if request.method == "POST":
+        title = request.form.get("title")
+        year = int(request.form.get("year")) if request.form.get("year") else None
+        director = request.form.get("director")
+        genres = [g.strip() for g in request.form.get("genres", "").split("|")]
+        cast = [c.strip() for c in request.form.get("cast", "").split("|")]
+
+        poster = request.files.get("poster")
+        if poster and poster.filename != "":
+            poster_path = f"posters/{poster.filename}"
+            poster.save(os.path.join(current_app.root_path, "static", poster_path))
+        else:
+            poster_path = movie.get("poster_path")  # mantener imagen existente
+
+        movies_col.update_one({"movieId": movieId}, {
+            "$set": {
+                "title": title,
+                "year": year,
+                "director": director,
+                "genres": genres,
+                "cast": cast,
+                "poster_path": poster_path
+            }
+        })
+
+        flash("Película actualizada correctamente.", "success")
+        return redirect(url_for("movie_detail", movieId=movieId))
+
+    return render_template("edit_movie.html", movie=movie)
 # -------------------------
 # Reviews / watchlist / follow
 # -------------------------
@@ -336,7 +484,14 @@ def rate_movie(movieId):
         flash('Calificación inválida','error')
         return redirect(url_for('movie_detail', movieId=movieId))
     text = request.form.get('review_text','').strip()
-    reviews_col.insert_one({'userId': user['_id'], 'username': user['username'], 'movieId': movieId, 'rating': rating, 'text': text, 'created_at': datetime.utcnow()})
+    reviews_col.insert_one({
+        'userId': user['_id'],
+        'username': user['username'],  # Guardar usuario
+        'movieId': movieId,
+        'rating': rating,
+        'text': text,
+        'created_at': datetime.utcnow()
+    })
     flash('Reseña guardada','success')
     return redirect(url_for('movie_detail', movieId=movieId))
 
@@ -390,11 +545,59 @@ def unfollow_user(username):
 @require_login
 def perfil():
     user = users_col.find_one({'_id': ObjectId(session['user_id'])})
-    reseñas = list(reviews_col.find({'userId': user['_id']}).sort('created_at',-1).limit(100))
-    watchlist = list(watchlist_col.find({'userId': user['_id']}).limit(100))
+
+    # Películas favoritas
+    fav_movies = []
+    if "fav_movies" in user:
+        for title in user["fav_movies"]:
+            movie = movies_col.find_one({'title': title})
+            fav_movies.append(movie if movie else {"title": title, "poster_path": None, "year": None, "movieId": None})
+
+    # Reseñas
+    reseñas = []
+    for r in reviews_col.find({'userId': user['_id']}).sort('created_at', -1).limit(100):
+        movie = movies_col.find_one({'movieId': r['movieId']})
+        r['movie'] = movie if movie else {"title": "Desconocida", "poster_path": None}
+        reseñas.append(r)
+
+    # Watchlist
+    watchlist = []
+    for w in watchlist_col.find({'userId': user['_id']}).limit(100):
+        movie = movies_col.find_one({'movieId': w['movieId']})
+        w['movie'] = movie if movie else {"title": "Desconocida", "poster_path": None}
+        watchlist.append(w)
+
     following = list(follow_col.find({'follower': user['_id']}))
     followers = list(follow_col.find({'followed': user['_id']}))
-    return render_template('perfil.html', user=user, reseñas=reseñas, watchlist=watchlist, following=following, followers=followers)
+
+    return render_template(
+        'perfil.html',
+        user=user,
+        fav_movies=fav_movies,
+        reseñas=reseñas,
+        watchlist=watchlist,
+        following=following,
+        followers=followers
+    )
+
+@app.route('/perfil/edit', methods=['GET','POST'])
+@require_login
+def edit_profile():
+    user = users_col.find_one({'_id': ObjectId(session['user_id'])})
+    if request.method == 'POST':
+        update_data = {}
+        if request.form.get('fav_movies'):
+            update_data['fav_movies'] = [m.strip() for m in request.form.get('fav_movies').split('|')]
+        if request.files.get('profile_pic'):
+            pic = request.files['profile_pic']
+            if allowed_file(pic.filename):
+                filename = secure_filename(f"profile_{user['_id']}_{pic.filename}")
+                pic.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+                update_data['profile_pic'] = f'posters/{filename}'
+        users_col.update_one({'_id': user['_id']}, {'$set': update_data})
+        flash('Perfil actualizado', 'success')
+        return redirect(url_for('perfil'))
+    return render_template('edit_profile.html', user=user)
 
 # -------------------------
 # ADMIN: list de análisis y ejecución
@@ -410,14 +613,18 @@ def analisis_index():
         {'id':'top_actors','title':'Top actores'},
         {'id':'ratings_distribution','title':'Distribución de calificaciones'},
     ]
-    return render_template('admin_analisis.html', analyses=analyses)
+    return render_template('analisis.html', analyses=analyses)
+
+from tqdm import tqdm
 
 @app.route('/admin/analisis/run/<analysis_id>')
 @require_login
 @require_admin
 def run_admin_analysis(analysis_id):
-    # NOTA: No forzamos spark; usamos agregaciones Mongo para speed
-    q = request.args.get('busqueda','').strip()
+    q = request.args.get('busqueda', '').strip()
+    use_spark = request.args.get('spark', '0') == '1'
+
+    # --- Configuración estilo gráficos ---
     sns.set_theme(style="darkgrid")
     plt.rcParams.update({
         "axes.facecolor": "#2E2E2E",
@@ -431,42 +638,83 @@ def run_admin_analysis(analysis_id):
         "grid.linestyle": "--",
     })
     sns.set_palette("bright")
+    def run_with_progress_iterable(iterable, desc="Procesando"):
+        print(f"[INFO] {desc}...")
+        return iterable
 
-    def df_from_pipeline(pipeline):
-        rows = list(movies_col.aggregate([p for p in pipeline], allowDiskUse=True))
-        if not rows:
-            return pd.DataFrame()
-        return pd.DataFrame(rows)
+    def df_from_pipeline(pipeline, collection=movies_col, desc="Pipeline"):
+        rows = list(run_with_progress_iterable(
+            collection.aggregate([p for p in pipeline], allowDiskUse=True),
+            desc=desc
+        ))
+        return pd.DataFrame(rows) if rows else pd.DataFrame()
 
+    spark = None
+    if use_spark:
+        spark = get_spark_session_singleton()
+        if spark is None:
+            flash('Spark no disponible. Ejecutando con Mongo.', 'warning')
+            use_spark = False
+
+    # -----------------------------
     # TOP GÉNEROS
+    # -----------------------------
     if analysis_id == 'top_genres':
-        sample = movies_col.find_one({}, {'genres':1})
-        pipeline = []
-        if q:
-            pipeline.append({'$match': {'genres': {'$regex': q, '$options':'i'}}})
-        if sample and isinstance(sample.get('genres'), str):
-            pipeline += [
-                {'$project': {'genres': {'$split':['$genres','|']}}}, {'$unwind':'$genres'},
-                {'$group': {'_id':'$genres','count':{'$sum':1}}},
-                {'$sort': {'count': -1}}, {'$limit': 50},
-                {'$project': {'genre':'$_id','count':1,'_id':0}}
-            ]
+        if use_spark and spark:
+            sample_docs = list(run_with_progress_iterable(
+                movies_col.find({}, {'movieId': 1, 'genres': 1}).limit(5000),
+                desc="Cargando muestra Spark"
+            ))
+            if not sample_docs:
+                flash('No hay datos para Spark.', 'error')
+                return redirect(url_for('analisis_index'))
+
+            pdf = pd.DataFrame(sample_docs)
+            sdf = spark.createDataFrame(pdf)
+            from pyspark.sql.functions import split, explode, col, trim
+            sdf2 = sdf.withColumn('genres', explode(split(col('genres'), '\\|')))
+            sdf2 = sdf2.withColumn('genres', trim(col('genres')))
+            grouped = sdf2.groupBy('genres').count().orderBy('count', ascending=False).limit(50)
+
+            rows = [{'genre': r['genres'], 'count': int(r['count'])} for r in grouped.collect()]
+            df = pd.DataFrame(rows)
         else:
+            pipeline = []
+            if q:
+                pipeline.append({'$match': {'genres': {'$regex': q, '$options': 'i'}}})
+
             pipeline += [
-                {'$unwind':'$genres'},
-                {'$group': {'_id':'$genres','count':{'$sum':1}}},
+                {'$project': {
+                    'genres': {
+                        '$cond': [
+                            {'$eq': [{'$type': "$genres"}, "string"]},
+                            {'$split': ["$genres", "|"]},
+                            "$genres"
+                        ]
+                    }
+                }},
+                {'$unwind': '$genres'},
+                {'$group': {'_id': '$genres', 'count': {'$sum': 1}}},
                 {'$sort': {'count': -1}}, {'$limit': 50},
-                {'$project': {'genre':'$_id','count':1,'_id':0}}
+                {'$project': {'genre': '$_id', 'count': 1, '_id': 0}}
             ]
-        df = df_from_pipeline(pipeline)
+
+            df = df_from_pipeline(pipeline, desc="Procesando géneros")
+
         if not df.empty:
-            fig, ax = plt.subplots(figsize=(10,5))
+            fig, ax = plt.subplots(figsize=(10, 5))
             sns.barplot(x='genre', y='count', data=df, ax=ax)
             ax.set_title("Top Géneros")
             plt.xticks(rotation=45, ha='right')
-            return render_template('analysis_result.html', title='Top géneros', summary=f"Top {len(df)} géneros", img_b64=image_to_base64_bytes(fig), tabla=df.to_dict(orient='records'))
+            return render_template('analysis_result.html',
+                                title='Top géneros',
+                                summary=f"Top {len(df)} géneros",
+                                img_b64=image_to_base64_bytes(fig),
+                                tabla=df.to_dict(orient='records'))
 
+    # -----------------------------
     # PELÍCULAS POR AÑO
+    # -----------------------------
     if analysis_id == 'movies_per_year':
         pipeline = []
         if q:
@@ -475,14 +723,20 @@ def run_admin_analysis(analysis_id):
             {'$group': {'_id': '$year', 'count': {'$sum': 1}}},
             {'$sort': {'_id': 1}}
         ]
-        df = df_from_pipeline(pipeline)
+        df = df_from_pipeline(pipeline, desc="Agrupando por año")
         if not df.empty:
-            fig, ax = plt.subplots(figsize=(10,5))
+            fig, ax = plt.subplots(figsize=(10, 5))
             sns.lineplot(data=df, x='_id', y='count', marker='o', ax=ax)
             ax.set_title("Películas por Año")
-            return render_template('analysis_result.html', title='Películas por Año', summary="Conteo anual", img_b64=image_to_base64_bytes(fig), tabla=df.to_dict(orient='records'))
+            return render_template('analysis_result.html',
+                                   title='Películas por Año',
+                                   summary="Conteo anual",
+                                   img_b64=image_to_base64_bytes(fig),
+                                   tabla=df.to_dict(orient='records'))
 
+    # -----------------------------
     # TOP DIRECTORES
+    # -----------------------------
     if analysis_id == 'top_directors':
         pipeline = []
         if q:
@@ -491,15 +745,21 @@ def run_admin_analysis(analysis_id):
             {'$group': {'_id': '$director', 'count': {'$sum': 1}}},
             {'$sort': {'count': -1}}, {'$limit': 20}
         ]
-        df = df_from_pipeline(pipeline)
+        df = df_from_pipeline(pipeline, desc="Procesando directores")
         if not df.empty:
-            fig, ax = plt.subplots(figsize=(10,5))
+            fig, ax = plt.subplots(figsize=(10, 5))
             sns.barplot(x='_id', y='count', data=df, ax=ax)
             ax.set_title("Top Directores")
             plt.xticks(rotation=45, ha='right')
-            return render_template('analysis_result.html', title='Top Directores', summary="Directores con más películas", img_b64=image_to_base64_bytes(fig), tabla=df.to_dict(orient='records'))
+            return render_template('analysis_result.html',
+                                   title='Top Directores',
+                                   summary="Directores con más películas",
+                                   img_b64=image_to_base64_bytes(fig),
+                                   tabla=df.to_dict(orient='records'))
 
+    # -----------------------------
     # TOP ACTORES
+    # -----------------------------
     if analysis_id == 'top_actors':
         pipeline = []
         if q:
@@ -509,17 +769,22 @@ def run_admin_analysis(analysis_id):
             {'$group': {'_id': '$cast', 'count': {'$sum': 1}}},
             {'$sort': {'count': -1}}, {'$limit': 20}
         ]
-        df = df_from_pipeline(pipeline)
+        df = df_from_pipeline(pipeline, desc="Procesando actores")
         if not df.empty:
-            fig, ax = plt.subplots(figsize=(10,5))
+            fig, ax = plt.subplots(figsize=(10, 5))
             sns.barplot(x='_id', y='count', data=df, ax=ax)
             ax.set_title("Top Actores")
             plt.xticks(rotation=45, ha='right')
-            return render_template('analysis_result.html', title='Top Actores', summary="Actores con más películas", img_b64=image_to_base64_bytes(fig), tabla=df.to_dict(orient='records'))
+            return render_template('analysis_result.html',
+                                   title='Top Actores',
+                                   summary="Actores con más películas",
+                                   img_b64=image_to_base64_bytes(fig),
+                                   tabla=df.to_dict(orient='records'))
 
-    # DISTRIBUCIÓN CALIFICACIONES
+    # -----------------------------
+    # DISTRIBUCIÓN DE CALIFICACIONES
+    # -----------------------------
     if analysis_id == 'ratings_distribution':
-        # usar collection reseñas
         pipeline = []
         if q:
             pipeline.append({'$match': {'text': {'$regex': q, '$options': 'i'}}})
@@ -527,17 +792,29 @@ def run_admin_analysis(analysis_id):
             {'$group': {'_id': '$rating', 'count': {'$sum': 1}}},
             {'$sort': {'_id': 1}}
         ]
-        rows = list(reviews_col.aggregate(pipeline, allowDiskUse=True))
+        rows = list(run_with_progress_iterable(reviews_col.aggregate(pipeline, allowDiskUse=True),
+                                               desc="Procesando calificaciones"))
         df = pd.DataFrame(rows) if rows else pd.DataFrame()
         if not df.empty:
-            fig, ax = plt.subplots(figsize=(8,5))
+            fig, ax = plt.subplots(figsize=(8, 5))
             sns.barplot(x='_id', y='count', data=df, ax=ax)
             ax.set_title("Distribución de Calificaciones")
             ax.set_xlabel("Calificación")
             ax.set_ylabel("Cantidad")
-            return render_template('analysis_result.html', title='Distribución de Calificaciones', summary="Histograma de calificaciones", img_b64=image_to_base64_bytes(fig), tabla=df.to_dict(orient='records'))
+            return render_template('analysis_result.html',
+                                   title='Distribución de Calificaciones',
+                                   summary="Histograma de calificaciones",
+                                   img_b64=image_to_base64_bytes(fig),
+                                   tabla=df.to_dict(orient='records'))
 
-    return render_template('analysis_result.html', title='Análisis', summary='Sin datos', img_b64=None, tabla=[])
+    # -----------------------------
+    # DEFAULT
+    # -----------------------------
+    return render_template('analysis_result.html',
+                           title='Análisis',
+                           summary='Sin datos',
+                           img_b64=None,
+                           tabla=[])
 
 # -------------------------
 # API búsqueda

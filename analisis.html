@@ -1,57 +1,49 @@
-{% extends "base.html" %}
-{% block title %} Análisis {% endblock %}
-
+{% extends 'base.html' %}
 {% block content %}
-<h2>Ejecutar Análisis Spark</h2>
+<div class="container py-4">
+    <h2 class="mb-4">Análisis Disponibles</h2>
 
-<button id="runAnalysisBtn" data-analysis="1">Ejecutar análisis</button>
+    <form method="GET" action="" onsubmit="mostrarCarga()" class="mb-4 d-flex">
+        <input type="text" name="busqueda" placeholder="Buscar..." value="{{ request.args.get('busqueda','') }}"
+               class="form-control me-2">
+        <button type="submit" class="btn btn-outline-light">Buscar</button>
+    </form>
 
-<!-- Barra de carga -->
-<div id="loaderContainer" style="display:none; margin-top:20px;">
-    <div style="width:100%; background:#ddd; border-radius:10px;">
-        <div id="loaderBar" style="width:0%; height:20px; background:#4caf50; border-radius:10px;"></div>
+    <div id="cargando" style="display:none; text-align:center; margin:20px;">
+        <div class="spinner"></div>
+        <p class="mt-2">Procesando análisis... por favor espera.</p>
     </div>
-    <p id="loaderText">Cargando análisis...</p>
+
+    <div class="list-group">
+        {% for a in analyses %}
+        <a href="{{ url_for('run_admin_analysis', analysis_id=a.id) }}?busqueda={{ request.args.get('busqueda','') }}&spark=0"
+           onclick="mostrarCarga()"
+           class="list-group-item list-group-item-action bg-dark text-light border-secondary">
+            🔎 {{ a.title }}
+        </a>
+        {% endfor %}
+    </div>
 </div>
 
-<!-- Resultado -->
-<div id="result" style="margin-top:20px;"></div>
+<style>
+.spinner {
+    border: 8px solid #f3f3f3;
+    border-top: 8px solid #00ff88;
+    border-radius: 50%;
+    width: 60px;
+    height: 60px;
+    animation: spin 1s linear infinite;
+    margin: auto;
+}
+@keyframes spin {
+    0% { transform: rotate(0deg); }
+    100% { transform: rotate(360deg); }
+}
+</style>
 
 <script>
-document.getElementById("runAnalysisBtn").addEventListener("click", function() {
-    const analysisId = this.getAttribute("data-analysis");
-
-    // Mostrar loader
-    document.getElementById("loaderContainer").style.display = "block";
-    document.getElementById("loaderBar").style.width = "0%";
-    document.getElementById("loaderText").innerText = "Iniciando...";
-
-    // Simulación de progreso mientras Spark corre
-    let progress = 0;
-    let interval = setInterval(() => {
-        if (progress < 95) {  // no llega a 100% hasta que termine
-            progress += 5;
-            document.getElementById("loaderBar").style.width = progress + "%";
-            document.getElementById("loaderText").innerText = "Procesando... " + progress + "%";
-        }
-    }, 500);
-
-    // Petición AJAX al backend
-    fetch(`/admin/analisis/run/${analysisId}`, {method: "POST"})
-        .then(response => response.json())
-        .then(data => {
-            clearInterval(interval);
-            document.getElementById("loaderBar").style.width = "100%";
-            document.getElementById("loaderText").innerText = "Completado ✅";
-
-            document.getElementById("result").innerHTML =
-                `<pre>${JSON.stringify(data, null, 2)}</pre>`;
-        })
-        .catch(err => {
-            clearInterval(interval);
-            document.getElementById("loaderText").innerText = "Error ❌";
-            document.getElementById("result").innerText = err;
-        });
-});
+function mostrarCarga() {
+    document.getElementById("cargando").style.display = "block";
+}
 </script>
 {% endblock %}

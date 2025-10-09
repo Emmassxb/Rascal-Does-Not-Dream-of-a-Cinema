@@ -1,7 +1,26 @@
 {% extends "base.html" %}
 {% block title %}Inicio{% endblock %}
+
 {% block content %}
-<h2>Películas</h2>
+<h2>Buscar</h2>
+
+<!-- Barra de búsqueda + selector -->
+<form method="GET" class="d-flex mb-4">
+    <input type="text" name="busqueda" class="form-control me-2"
+           placeholder="Buscar..." value="{{ busqueda }}">
+    <select name="tipo_busqueda" class="form-select me-2">
+        <option value="movies" {% if tipo_busqueda == 'movies' %}selected{% endif %}>Películas</option>
+        <option value="directors" {% if tipo_busqueda == 'directors' %}selected{% endif %}>Directores</option>
+        <option value="cast" {% if tipo_busqueda == 'cast' %}selected{% endif %}>Reparto</option>
+        <option value="genres" {% if tipo_busqueda == 'genres' %}selected{% endif %}>Géneros</option>
+        <option value="users" {% if tipo_busqueda == 'users' %}selected{% endif %}>Usuarios</option>
+    </select>
+    <button type="submit" class="btn btn-primary">Buscar</button>
+</form>
+
+<!-- Resultados según tipo -->
+{% if peliculas %}
+<h3>Películas</h3>
 <div class="row g-3">
     {% for p in peliculas %}
     <div class="col-sm-6 col-md-4 col-lg-3">
@@ -19,4 +38,41 @@
     </div>
     {% endfor %}
 </div>
+{% endif %}
+
+{% if directores %}
+<h3>Directores</h3>
+<ul>
+    {% for d in directores %}
+    <li>{{ d.name }}</li>
+    {% endfor %}
+</ul>
+{% endif %}
+
+{% if cast %}
+<h3>Reparto</h3>
+<ul>
+    {% for c in cast %}
+    <li>{{ c.name }}</li>
+    {% endfor %}
+</ul>
+{% endif %}
+
+{% if generos %}
+<h3>Géneros</h3>
+<ul>
+    {% for g in generos %}
+    <li>{{ g.name }}</li>
+    {% endfor %}
+</ul>
+{% endif %}
+
+{% if usuarios %}
+<h3>Usuarios</h3>
+<ul>
+    {% for u in usuarios %}
+    <li><a href="{{ url_for('perfil', user_id=u._id) }}">{{ u.username }}</a></li>
+    {% endfor %}
+</ul>
+{% endif %}
 {% endblock %}

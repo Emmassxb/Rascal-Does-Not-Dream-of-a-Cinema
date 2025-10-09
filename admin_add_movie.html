@@ -3,13 +3,38 @@
 {% block content %}
 <h3>Agregar / Actualizar Película</h3>
 <form method="POST" enctype="multipart/form-data">
-  <div class="mb-2"><label>movieId</label><input name="movieId" class="form-control" required></div>
-  <div class="mb-2"><label>Título</label><input name="title" class="form-control" required></div>
-  <div class="mb-2"><label>Año</label><input name="year" class="form-control"></div>
-  <div class="mb-2"><label>Géneros (separados por | )</label><input name="genres" class="form-control"></div>
-  <div class="mb-2"><label>Director</label><input name="director" class="form-control"></div>
-  <div class="mb-2"><label>Cast (separados por | )</label><input name="cast" class="form-control"></div>
-  <div class="mb-2"><label>Poster</label><input type="file" name="poster" class="form-control"></div>
+  {# movieId ahora es automático, no se pide al usuario #}
+
+  <div class="mb-2">
+    <label>Título</label>
+    <input name="title" class="form-control" required>
+  </div>
+
+  <div class="mb-2">
+    <label>Año</label>
+    <input name="year" class="form-control">
+  </div>
+
+  <div class="mb-2">
+    <label>Géneros (separados por | )</label>
+    <input name="genres" class="form-control">
+  </div>
+
+  <div class="mb-2">
+    <label>Director</label>
+    <input name="director" class="form-control">
+  </div>
+
+  <div class="mb-2">
+    <label>Cast (separados por | )</label>
+    <input name="cast" class="form-control">
+  </div>
+
+  <div class="mb-2">
+    <label>Poster</label>
+    <input type="file" name="poster" class="form-control">
+  </div>
+
   <button class="btn btn-light">Guardar</button>
 </form>
 {% endblock %}
